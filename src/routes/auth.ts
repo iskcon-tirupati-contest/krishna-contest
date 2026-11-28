@@ -9,6 +9,7 @@ import {
   verifyOtp,
   consumeForgotPasswordToken,
   getOtpChannelLabel,
+  isWhatsappOtpEnabled,
 } from "../services/otp";
 
 const router = express.Router();
@@ -16,6 +17,9 @@ const router = express.Router();
 const isValidIndianMobile = (v: string) => /^[6-9]\d{9}$/.test(String(v || "").trim());
 const normPhone = (v: string) => String(v || "").replace(/\D/g, "").slice(-10);
 const normName = (v: string) => String(v || "").trim().replace(/\s+/g, " ");
+
+const PASSWORD_RESET_REQUEST_MSG =
+  "Your request for password change is submitted, our team will contact you.";
 
 function setAuthCookie(res: Response, token: string) {
   const isProd = process.env.NODE_ENV === "production";
@@ -27,6 +31,50 @@ function setAuthCookie(res: Response, token: string) {
     path: "/",
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
+}
+
+async function ensurePasswordResetRequestsTable() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS password_reset_requests (
+      id BIGSERIAL PRIMARY KEY,
+      user_id UUID NULL,
+      phone VARCHAR(20) NOT NULL,
+      email TEXT NULL,
+      name TEXT NULL,
+      status VARCHAR(30) NOT NULL DEFAULT 'pending',
+      source VARCHAR(40) NOT NULL DEFAULT 'forgot_password',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      notes TEXT NULL
+    )
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_password_reset_requests_phone_created
+      ON password_reset_requests (phone, created_at DESC)
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_password_reset_requests_status
+      ON password_reset_requests (status, created_at DESC)
+  `);
+}
+
+async function createRegisteredUser(args: {
+  name: string;
+  phone: string;
+  password: string;
+  res: Response;
+}) {
+  const passwordHash = await hashPassword(args.password);
+  const created = await pool.query(
+    `INSERT INTO users (name, phone, phone_locked, email, password_hash)
+     VALUES ($1, $2, true, NULL, $3)
+     RETURNING id`,
+    [args.name, args.phone, passwordHash]
+  );
+  const userId = created.rows[0].id;
+  const token = generateToken(userId);
+  setAuthCookie(args.res, token);
+  return { userId, redirect: "/dashboard" };
 }
 
 function isTestModeBlocked(user: { phone?: string; role?: string }) {
@@ -42,7 +90,11 @@ function isTestModeBlocked(user: { phone?: string; role?: string }) {
 
 /* ---------- Register page ---------- */
 router.get("/register", (_req: Request, res: Response) => {
-  return res.render("register", { error: null, old: {} });
+  return res.render("register", {
+    error: null,
+    old: {},
+    otpEnabled: isWhatsappOtpEnabled(),
+  });
 });
 
 router.post(
@@ -95,6 +147,18 @@ router.post(
         return res.status(400).json({
           ok: false,
           message: "This mobile number is already registered. Please login.",
+        });
+      }
+
+      // Temporary bypass while WhatsApp OTP provider is unavailable.
+      // OTP send/verify code remains intact for Exotel cutover.
+      if (!isWhatsappOtpEnabled()) {
+        const created = await createRegisteredUser({ name, phone, password, res });
+        return res.json({
+          ok: true,
+          bypassed: true,
+          message: "Account created successfully.",
+          redirect: created.redirect,
         });
       }
 
@@ -179,28 +243,20 @@ router.post(
         });
       }
 
-      await verifyOtp({
-        phone,
-        purpose: "register",
-        otp,
-      });
+      if (isWhatsappOtpEnabled()) {
+        await verifyOtp({
+          phone,
+          purpose: "register",
+          otp,
+        });
+      }
 
-      const passwordHash = await hashPassword(password);
-
-      const created = await pool.query(
-        `INSERT INTO users (name, phone, phone_locked, email, password_hash)
-         VALUES ($1, $2, true, NULL, $3)
-         RETURNING id`,
-        [name, phone, passwordHash]
-      );
-
-      const userId = created.rows[0].id;
-      const token = generateToken(userId);
-      setAuthCookie(res, token);
+      const created = await createRegisteredUser({ name, phone, password, res });
 
       return res.json({
         ok: true,
-        redirect: "/dashboard",
+        bypassed: !isWhatsappOtpEnabled(),
+        redirect: created.redirect,
       });
     } catch (e: any) {
       console.error("Register verify OTP error:", e);
@@ -323,6 +379,7 @@ router.post(
 router.get("/forgot-password", (_req: Request, res: Response) => {
   return res.render("forgot-password", {
     otpChannel: getOtpChannelLabel(),
+    otpEnabled: isWhatsappOtpEnabled(),
   });
 });
 
@@ -344,7 +401,7 @@ router.post(
 
     try {
       const existingUser = await pool.query(
-        `SELECT id, name FROM users WHERE phone=$1 LIMIT 1`,
+        `SELECT id, name, email FROM users WHERE phone=$1 LIMIT 1`,
         [phone]
       );
 
@@ -352,6 +409,32 @@ router.post(
         return res.status(400).json({
           ok: false,
           message: "This mobile number is not registered.",
+        });
+      }
+
+      // Temporary bypass: log a support ticket instead of sending OTP.
+      // Full OTP verify/reset routes remain available when WHATSAPP_OTP_ENABLED=true.
+      if (!isWhatsappOtpEnabled()) {
+        await ensurePasswordResetRequestsTable();
+
+        const user = existingUser.rows[0];
+        await pool.query(
+          `INSERT INTO password_reset_requests
+             (user_id, phone, email, name, status, source, notes)
+           VALUES ($1, $2, $3, $4, 'pending', 'forgot_password', $5)`,
+          [
+            user.id,
+            phone,
+            user.email || null,
+            user.name || null,
+            "OTP bypass active — team follow-up required",
+          ]
+        );
+
+        return res.json({
+          ok: true,
+          bypassed: true,
+          message: PASSWORD_RESET_REQUEST_MSG,
         });
       }
 
@@ -390,6 +473,13 @@ router.post(
       .withMessage("Please enter the 6-digit OTP."),
   ],
   async (req: Request, res: Response) => {
+    if (!isWhatsappOtpEnabled()) {
+      return res.status(400).json({
+        ok: false,
+        message: PASSWORD_RESET_REQUEST_MSG,
+      });
+    }
+
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({ ok: false, message: errors.array()[0].msg });
@@ -450,6 +540,13 @@ router.post(
       .withMessage("Please confirm your new password."),
   ],
   async (req: Request, res: Response) => {
+    if (!isWhatsappOtpEnabled()) {
+      return res.status(400).json({
+        ok: false,
+        message: PASSWORD_RESET_REQUEST_MSG,
+      });
+    }
+
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
       return res.status(400).json({ ok: false, message: errors.array()[0].msg });

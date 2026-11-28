@@ -27,6 +27,16 @@ const OTP_VERIFY_TOKEN_TTL_MINUTES = Number(process.env.OTP_VERIFY_TOKEN_TTL_MIN
 
 const OTP_PROVIDER = String(process.env.OTP_PROVIDER || "mnv_whatsapp").trim().toLowerCase();
 
+/**
+ * Master switch for WhatsApp OTP (register + forgot-password).
+ * Set WHATSAPP_OTP_ENABLED=false to temporarily bypass OTP while keeping all OTP code intact.
+ * Default: true (OTP required) when the env var is unset.
+ */
+export function isWhatsappOtpEnabled() {
+  const v = String(process.env.WHATSAPP_OTP_ENABLED ?? "true").trim().toLowerCase();
+  return !(v === "false" || v === "0" || v === "no" || v === "off");
+}
+
 function nowIso() {
   return new Date().toISOString();
 }

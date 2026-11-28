@@ -204,7 +204,7 @@
               <svg class="input-icon" viewBox="0 0 24 24"><path d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg>
               <input id="phone" name="phone" placeholder="10-digit mobile number" inputmode="numeric" maxlength="10" autocomplete="tel" required/>
             </div>
-            <div class="hint">We'll use this number to verify your account.</div>
+            <div class="hint"><%= typeof otpEnabled !== 'undefined' && !otpEnabled ? 'This mobile number will be used for your account login.' : "We'll use this number to verify your account." %></div>
           </div>
 
           <div class="form-group">
@@ -232,6 +232,7 @@
             <div class="match-hint" id="matchHint"></div>
           </div>
 
+          <% if (typeof otpEnabled === 'undefined' || otpEnabled) { %>
                     <div id="otpSection" class="otp-box">
             <div class="otp-sub" id="otpSubtext">
               We’ve sent a 6-digit OTP to your mobile number.
@@ -261,6 +262,7 @@
               Didn’t receive it? Wait <span id="otpCountdown">30</span>s and resend.
             </div>
           </div>
+          <% } %>
 
 
           <button type="submit" id="registerBtn" class="submit-btn">
@@ -283,6 +285,7 @@
 
 <script>
 (function () {
+  const otpEnabled = <%= typeof otpEnabled === 'undefined' ? 'true' : (otpEnabled ? 'true' : 'false') %>;
   const nameEl = document.getElementById("name");
   const phoneEl = document.getElementById("phone");
   const passwordEl = document.getElementById("password");
@@ -367,18 +370,20 @@
   }
 
   function resetOtpFlow(silent) {
+    if (!otpEnabled) return;
     otpSent = false;
     lastOtpPayloadKey = "";
-    otpEl.value = "";
-    otpSection.classList.remove("active");
+    if (otpEl) otpEl.value = "";
+    if (otpSection) otpSection.classList.remove("active");
     registerBtn.innerHTML = registerDefaultBtn();
     clearInterval(resendTimer);
-    resendOtpBtn.disabled = true;
-    otpCountdown.textContent = "30";
+    if (resendOtpBtn) resendOtpBtn.disabled = true;
+    if (otpCountdown) otpCountdown.textContent = "30";
     if (!silent) clearMsg();
   }
 
   function startResendTimer(seconds) {
+    if (!otpEnabled || !otpCountdown || !resendOtpBtn) return;
     resendSecs = Number(seconds || 30);
     otpCountdown.textContent = String(resendSecs);
     resendOtpBtn.disabled = true;
@@ -395,8 +400,9 @@
   }
 
   function showOtpSection(phone, channel) {
+    if (!otpEnabled || !otpSection || !otpEl) return;
     otpSection.classList.add("active");
-    otpSubtext.textContent = `We’ve sent a 6-digit OTP via ${channel || "OTP"} to +91 ${phone}.`;
+    if (otpSubtext) otpSubtext.textContent = `We’ve sent a 6-digit OTP via ${channel || "OTP"} to +91 ${phone}.`;
     registerBtn.innerHTML = verifyDefaultBtn();
     otpEl.focus();
   }
@@ -418,17 +424,19 @@
   phoneEl.addEventListener("input", () => {
     phoneEl.value = phoneEl.value.replace(/\D/g, "").slice(0, 10);
     clearMsg();
-    if (otpSent) resetOtpFlow(true);
+    if (otpEnabled && otpSent) resetOtpFlow(true);
   });
 
-  otpEl.addEventListener("input", () => {
-    otpEl.value = otpEl.value.replace(/\D/g, "").slice(0, 6);
-  });
+  if (otpEl) {
+    otpEl.addEventListener("input", () => {
+      otpEl.value = otpEl.value.replace(/\D/g, "").slice(0, 6);
+    });
+  }
 
   [nameEl, passwordEl, confirmPasswordEl].forEach((el) => {
     el.addEventListener("input", () => {
       clearMsg();
-      if (otpSent && payloadKey() !== lastOtpPayloadKey) {
+      if (otpEnabled && otpSent && payloadKey() !== lastOtpPayloadKey) {
         resetOtpFlow(true);
       }
     });
@@ -481,7 +489,7 @@
   async function sendOtpRequest() {
     const form = validateForm();
     registerBtn.disabled = true;
-    registerBtn.innerHTML = spinner("Sending OTP...");
+    registerBtn.innerHTML = spinner(otpEnabled ? "Sending OTP..." : "Creating Account...");
 
     try {
       const r = await fetch("/register/send-otp", {
@@ -491,7 +499,14 @@
       });
 
       const data = await r.json();
-      if (!r.ok || !data.ok) throw new Error(data.message || "Failed to send OTP.");
+      if (!r.ok || !data.ok) throw new Error(data.message || (otpEnabled ? "Failed to send OTP." : "Registration failed."));
+
+      // OTP bypass: account already created on server
+      if (data.bypassed || data.redirect) {
+        showOk(data.message || "Account created successfully! Redirecting...");
+        window.location.href = data.redirect || "/dashboard";
+        return;
+      }
 
       otpSent = true;
       lastOtpPayloadKey = payloadKey();
@@ -499,7 +514,7 @@
       showOk(data.message || "OTP sent successfully.");
       startResendTimer(Number(data.cooldownSeconds || 30));
     } catch (e) {
-      showError(e.message || "Failed to send OTP.");
+      showError(e.message || (otpEnabled ? "Failed to send OTP." : "Registration failed."));
     } finally {
       registerBtn.disabled = false;
       registerBtn.innerHTML = otpSent ? verifyDefaultBtn() : registerDefaultBtn();
@@ -536,36 +551,52 @@
     }
   }
 
-  resendOtpBtn.addEventListener("click", async () => {
-    try {
-      const form = validateForm();
-      resendOtpBtn.disabled = true;
+  if (resendOtpBtn) {
+    resendOtpBtn.addEventListener("click", async () => {
+      try {
+        const form = validateForm();
+        resendOtpBtn.disabled = true;
 
-      const r = await fetch("/register/send-otp", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(form),
-      });
+        const r = await fetch("/register/send-otp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(form),
+        });
 
-      const data = await r.json();
-      if (!r.ok || !data.ok) throw new Error(data.message || "Failed to resend OTP.");
+        const data = await r.json();
+        if (!r.ok || !data.ok) throw new Error(data.message || "Failed to resend OTP.");
 
-      otpEl.value = "";
-      otpEl.focus();
-      showOk(data.message || "OTP resent successfully.");
-      showOtpSection(form.phone, data.channel || "WhatsApp");
-      startResendTimer(Number(data.cooldownSeconds || 30));
-      otpSent = true;
-      lastOtpPayloadKey = payloadKey();
-    } catch (e) {
-      showError(e.message || "Failed to resend OTP.");
-      resendOtpBtn.disabled = false;
-    }
-  });
+        if (data.bypassed || data.redirect) {
+          showOk(data.message || "Account created successfully! Redirecting...");
+          window.location.href = data.redirect || "/dashboard";
+          return;
+        }
+
+        if (otpEl) {
+          otpEl.value = "";
+          otpEl.focus();
+        }
+        showOk(data.message || "OTP resent successfully.");
+        showOtpSection(form.phone, data.channel || "WhatsApp");
+        startResendTimer(Number(data.cooldownSeconds || 30));
+        otpSent = true;
+        lastOtpPayloadKey = payloadKey();
+      } catch (e) {
+        showError(e.message || "Failed to resend OTP.");
+        resendOtpBtn.disabled = false;
+      }
+    });
+  }
 
   regForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     clearMsg();
+
+    // Bypass mode: create account in one step (no OTP UI)
+    if (!otpEnabled) {
+      await sendOtpRequest();
+      return;
+    }
 
     if (!otpSent) {
       await sendOtpRequest();
